@@ -2,6 +2,108 @@ import Cocoa
 import CoreImage
 import Foundation
 
+
+final class ArtworkPreviewView: NSImageView {
+    var onImageDropped: ((NSImage, String, String) -> Void)?
+    var onPanDelta: ((CGFloat, CGFloat) -> Void)?
+    var onZoomDelta: ((CGFloat) -> Void)?
+    var isPanningEnabled: Bool = true
+
+    private var dragStartPoint: NSPoint?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        registerForDraggedTypes([.fileURL, .tiff, .png, .URL, .string])
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        registerForDraggedTypes([.fileURL, .tiff, .png, .URL, .string])
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        return .copy
+    }
+
+    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        return true
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        let pb = sender.draggingPasteboard
+
+        if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+           let url = urls.first,
+           let data = try? Data(contentsOf: url, options: [.uncached]),
+           let img = NSImage(data: data),
+           img.size.width > 0 {
+            onImageDropped?(img, "Dropped: \(url.lastPathComponent)", url.absoluteString)
+            return true
+        }
+
+        if let urls = pb.readObjects(forClasses: [NSURL.self], options: nil) as? [URL],
+           let url = urls.first {
+            if url.isFileURL,
+               let data = try? Data(contentsOf: url, options: [.uncached]),
+               let img = NSImage(data: data),
+               img.size.width > 0 {
+                onImageDropped?(img, "Dropped: \(url.lastPathComponent)", url.absoluteString)
+                return true
+            } else if let scheme = url.scheme?.lowercased(), (scheme == "http" || scheme == "https") {
+                URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
+                    if let data = data, let img = NSImage(data: data), img.size.width > 0 {
+                        DispatchQueue.main.async {
+                            self?.onImageDropped?(img, "Dropped Web Image", url.absoluteString)
+                        }
+                    }
+                }.resume()
+                return true
+            }
+        }
+
+        if let img = NSImage(pasteboard: pb), img.size.width > 0 {
+            onImageDropped?(img, "Dropped Image", "")
+            return true
+        }
+
+        return false
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if isPanningEnabled && self.image != nil {
+            dragStartPoint = convert(event.locationInWindow, from: nil)
+        } else {
+            super.mouseDown(with: event)
+        }
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        if isPanningEnabled, let start = dragStartPoint {
+            let current = convert(event.locationInWindow, from: nil)
+            let dx = current.x - start.x
+            let dy = current.y - start.y
+            dragStartPoint = current
+            onPanDelta?(dx, dy)
+        } else {
+            super.mouseDragged(with: event)
+        }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        dragStartPoint = nil
+        super.mouseUp(with: event)
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        if isPanningEnabled && self.image != nil && abs(event.scrollingDeltaY) > 0.01 {
+            let factor: CGFloat = event.hasPreciseScrollingDeltas ? 0.008 : 0.08
+            onZoomDelta?(event.scrollingDeltaY * factor)
+        } else {
+            super.scrollWheel(with: event)
+        }
+    }
+}
+
 struct LibraryEntry {
     let name: String
     let path: URL
@@ -9,6 +111,7 @@ struct LibraryEntry {
     var hasNIArtwork: Bool
     var localArtURL: URL?
     var isChecked: Bool
+    var isBundleOnly: Bool = false
 }
 
 struct LogEntry {
@@ -48,12 +151,14 @@ enum ActiveViewMode: Int {
 struct FinalizedOverlaySpec {
     var hasOverlay: Bool = false
     var title: String = ""
-    var fontName: String = "Arial Bold"
+    var fontName: String = "Helvetica Neue"
     var basePointSize: CGFloat = 34.0
+    var isBold: Bool = true
+    var isItalic: Bool = false
 }
 
 final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate {
-    let appVersion = "v40"
+    let appVersion = "v76"
 
     var window: NSWindow!
     var rootContainer: NSView!
@@ -65,13 +170,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
 
     var tableView: NSTableView!
     var titleLabel: NSTextField!
+    var bundleNoteLabel: NSTextField!
     var metaLabel: NSTextField!
     var tileCaption: NSTextField!
     var bannerCaption: NSTextField!
     var filterTitle: NSTextField!
     var batchTitleLabel: NSTextField!
-    var tileView: NSImageView!
-    var bannerView: NSImageView!
+    var tileView: ArtworkPreviewView!
+    var bannerView: ArtworkPreviewView!
+    var tileLockBadge: NSTextField!
+    var bannerLockBadge: NSTextField!
     var helpLabel: NSTextField!
     var statusLabel: NSTextField!
     var checkedLabel: NSTextField!
@@ -91,11 +199,20 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     var copyUrlBtn: NSButton!
     var helpBarBg: NSView!
     var selectFolderBtn: NSButton!
+    var scanDepthMinusBtn: NSButton!
+    var scanDepthPlusBtn: NSButton!
+    var scanDepthLabel: NSTextField!
+    var scanAsLabel: NSTextField!
+    var singleFolderBtn: NSButton!
+    var isSingleFolderMode: Bool = false
+    var maxScanDepth: Int = 2
+    var lastScannedRoot: URL?
     var themeToggleBtn: NSButton!
     var hiResToggleBtn: NSButton!
     var isHiResEnhanced: Bool = true
 
     // Add Text Overlay Card (to the right of Tile preview, above Save Thumbnail Only)
+    var corePreviewBoxBg: NSView!
     var addTextPanelBg: NSView!
     var addTextHeadline: NSTextField!
     var applyToLabel: NSTextField!
@@ -114,6 +231,27 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     var saveBtn: NSButton!
     var isNightMode: Bool = false
     var currentViewMode: ActiveViewMode = .workspace
+
+    // v43: Tile & Banner lock state, zoom & pan framing, and font traits
+    var isTileLocked: Bool = false
+    var isBannerLocked: Bool = false
+    var tileZoom: CGFloat = 1.0
+    var tilePan: CGPoint = .zero
+    var bannerZoom: CGFloat = 1.0
+    var bannerPan: CGPoint = .zero
+    var overlayBold: Bool = true
+    var overlayItalic: Bool = false
+
+    var lockTileBtn: NSButton!
+    var lockBannerBtn: NSButton!
+    var boldToggleBtn: NSButton!
+    var italicToggleBtn: NSButton!
+    var tileZoomSlider: NSSlider!
+    var bannerZoomSlider: NSSlider!
+    var tileZoomLabel: NSTextField!
+    var bannerZoomLabel: NSTextField!
+    var resetTileViewBtn: NSButton!
+    var resetBannerViewBtn: NSButton!
 
     // Filter Controls
     var filterControl: NSSegmentedControl!
@@ -412,29 +550,36 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         borderColor: NSColor,
         fontSize: CGFloat = 12.0
     ) {
-        btn.bezelStyle = .rounded
+        btn.bezelStyle = .regularSquare
         btn.isBordered = false
         btn.wantsLayer = true
         btn.layer?.backgroundColor = bgColor.cgColor
         btn.layer?.cornerRadius = 7.0
         btn.layer?.borderWidth = 1.0
         btn.layer?.borderColor = borderColor.cgColor
+        btn.title = title
 
+        let whiteCol = NSColor.white.usingColorSpace(.deviceRGB) ?? NSColor.white
+        let para = NSMutableParagraphStyle()
+        para.alignment = .center
         let attrTitle = NSAttributedString(
-            string: " \(title)",
+            string: title,
             attributes: [
-                .foregroundColor: NSColor.white,
-                .font: NSFont.systemFont(ofSize: fontSize, weight: .bold)
+                .foregroundColor: whiteCol,
+                .font: NSFont.systemFont(ofSize: fontSize, weight: .bold),
+                .paragraphStyle: para
             ]
         )
         btn.attributedTitle = attrTitle
         btn.attributedAlternateTitle = attrTitle
         btn.alignment = .center
 
-        if let whiteIcon = makeWhiteTintedIcon(symbolName: symbolName, accessibility: title, rightShift: 5.0) {
+        if let whiteIcon = makeWhiteTintedIcon(symbolName: symbolName, accessibility: title, rightShift: 8.0) {
             btn.image = whiteIcon
             btn.imagePosition = .imageLeading
+            btn.imageScaling = .scaleNone
         }
+        btn.needsDisplay = true
     }
 
     private func styleScopeToggleButton(_ btn: NSButton, selected: Bool) {
@@ -516,7 +661,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         }
         styleColoredActionButton(
             saveThumbOnlyBtn,
-            title: "Save Thumbnail Only",
+            title: "Save Tile Only",
             symbolName: "photo",
             bgColor: darkBlue.bg,
             borderColor: darkBlue.border
@@ -537,11 +682,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         )
         styleColoredActionButton(
             finaliseOverlayBtn,
-            title: "Finalise",
+            title: "Burn Text to Pic",
             symbolName: "checkmark.seal.fill",
             bgColor: lighterBlueBg,
             borderColor: lighterBlueBorder,
-            fontSize: 11.5
+            fontSize: 12.0
         )
         updateScopeToggleVisuals()
         refreshInfoPageContent()
@@ -576,17 +721,45 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         registerHelp(selectFolderBtn, "Choose your root Kontakt libraries folder to scan for .nki/.nkm/.nkb libraries.")
         topBarBg.addSubview(selectFolderBtn)
 
+        scanDepthMinusBtn = NSButton(title: "−", target: self, action: #selector(decreaseScanDepth))
+        scanDepthMinusBtn.frame = NSRect(x: 234, y: 5, width: 30, height: 30)
+        styleAppleButton(scanDepthMinusBtn, fontSize: 14, weight: .bold)
+        registerHelp(scanDepthMinusBtn, "Decrease Scan Depth by 1 level (minimum 1).")
+        topBarBg.addSubview(scanDepthMinusBtn)
+
+        scanDepthLabel = NSTextField(labelWithString: "Scan Depth: 2")
+        scanDepthLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold)
+        scanDepthLabel.alignment = .center
+        scanDepthLabel.frame = NSRect(x: 266, y: 11, width: 98, height: 18)
+        registerHelp(scanDepthLabel, "Maximum folder depth scanned below your selected root folder (1–10).")
+        topBarBg.addSubview(scanDepthLabel)
+
+        scanDepthPlusBtn = NSButton(title: "+", target: self, action: #selector(increaseScanDepth))
+        scanDepthPlusBtn.frame = NSRect(x: 366, y: 5, width: 30, height: 30)
+        styleAppleButton(scanDepthPlusBtn, fontSize: 14, weight: .bold)
+        registerHelp(scanDepthPlusBtn, "Increase Scan Depth by 1 level (up to 10) to find libraries inside nested subfolders.")
+        topBarBg.addSubview(scanDepthPlusBtn)
+
+        scanAsLabel = NSTextField(labelWithString: "Scan as:")
+        scanAsLabel.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+        scanAsLabel.frame = NSRect(x: 408, y: 11, width: 54, height: 18)
+        topBarBg.addSubview(scanAsLabel)
+
+        singleFolderBtn = NSButton(title: "Parent", target: self, action: #selector(toggleSingleFolderMode))
+        singleFolderBtn.setButtonType(.pushOnPushOff)
+        singleFolderBtn.state = .off
+        singleFolderBtn.frame = NSRect(x: 464, y: 5, width: 148, height: 30)
+        styleAppleButton(singleFolderBtn, symbolName: "folder.badge.gearshape", fontSize: 12, weight: .semibold)
+        registerHelp(singleFolderBtn, "Folder selection mode: set to 'Parent' to scan multiple libraries inside a root folder, or click to switch to 'Single Library' to pick one library folder directly.")
+        topBarBg.addSubview(singleFolderBtn)
+
         let csvBtn = NSButton(title: "Export Vendor CSV", target: self, action: #selector(exportVendorCSV))
-        csvBtn.frame = NSRect(x: 234, y: 5, width: 170, height: 30)
+        csvBtn.frame = NSRect(x: 622, y: 5, width: 170, height: 30)
         styleAppleButton(csvBtn, symbolName: "tablecells")
         registerHelp(csvBtn, "Save a CSV spreadsheet listing all scanned libraries, vendor folders, and artwork status.")
         topBarBg.addSubview(csvBtn)
 
-        hiResToggleBtn = NSButton(title: "HiRes Scale: ON", target: self, action: #selector(toggleHiResScale))
-        hiResToggleBtn.frame = NSRect(x: 412, y: 5, width: 145, height: 30)
-        styleAppleButton(hiResToggleBtn, symbolName: "sparkles", fontSize: 12, weight: .semibold)
-        registerHelp(hiResToggleBtn, "Upscale and sharpen low-resolution or soft source images so tiles and banners look crisp.")
-        topBarBg.addSubview(hiResToggleBtn)
+
 
         themeToggleBtn = NSButton(title: "Night Mode", target: self, action: #selector(toggleDayNight))
         themeToggleBtn.frame = NSRect(x: 1256, y: 5, width: 118, height: 30)
@@ -626,24 +799,29 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         workspaceContainer.autoresizingMask = [.width, .height]
         rootContainer.addSubview(workspaceContainer)
 
-        let scroll = NSScrollView(frame: NSRect(x: 14, y: 144, width: 420, height: 524))
+        let scroll = NSScrollView(frame: NSRect(x: 14, y: 144, width: 460, height: 524))
         scroll.hasVerticalScroller = true
+        scroll.hasHorizontalScroller = false
         scroll.borderType = .bezelBorder
         scroll.autoresizingMask = [.height]
 
-        tableView = NSTableView(frame: scroll.bounds)
+        tableView = NSTableView(frame: NSRect(x: 0, y: 0, width: 442, height: 520))
         tableView.usesAlternatingRowBackgroundColors = true
         tableView.rowHeight = 24
+        tableView.columnAutoresizingStyle = .noColumnAutoresizing
 
         let libCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("lib"))
         libCol.title = "Library"
-        libCol.width = 344
+        libCol.width = 382
+        libCol.minWidth = 160
         libCol.headerCell.alignment = .left
         tableView.addTableColumn(libCol)
 
         let batchCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("batch"))
         batchCol.title = "Batch"
-        batchCol.width = 56
+        batchCol.width = 58
+        batchCol.minWidth = 54
+        batchCol.maxWidth = 64
         batchCol.headerCell.alignment = .center
         tableView.addTableColumn(batchCol)
 
@@ -653,29 +831,29 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         registerHelp(scroll, "Click a library name to preview/edit it on the right; tick its Batch box on the right side to include it in batch actions below.")
         workspaceContainer.addSubview(scroll)
 
-        checkBarBg = makeRowBanner(frame: NSRect(x: 14, y: 6, width: 420, height: 128))
+        checkBarBg = makeRowBanner(frame: NSRect(x: 14, y: 6, width: 460, height: 128))
         checkBarBg.autoresizingMask = [.maxYMargin]
         workspaceContainer.addSubview(checkBarBg)
 
         batchTitleLabel = NSTextField(labelWithString: "Batch Processing (for Libraries Ticked in the Batch Column):")
         batchTitleLabel.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
-        batchTitleLabel.frame = NSRect(x: 10, y: 103, width: 400, height: 17)
+        batchTitleLabel.frame = NSRect(x: 10, y: 103, width: 440, height: 17)
         checkBarBg.addSubview(batchTitleLabel)
 
         let allBtn = NSButton(title: "Tick Shown", target: self, action: #selector(checkAllVisible))
-        allBtn.frame = NSRect(x: 8, y: 72, width: 108, height: 24)
+        allBtn.frame = NSRect(x: 8, y: 72, width: 112, height: 24)
         styleAppleButton(allBtn, symbolName: "checkmark.square", fontSize: 11.5)
         registerHelp(allBtn, "Tick the Batch checkbox for every library currently shown under your active filter.")
         checkBarBg.addSubview(allBtn)
 
         let noneBtn = NSButton(title: "Clear Ticks", target: self, action: #selector(uncheckAll))
-        noneBtn.frame = NSRect(x: 120, y: 72, width: 106, height: 24)
+        noneBtn.frame = NSRect(x: 124, y: 72, width: 112, height: 24)
         styleAppleButton(noneBtn, symbolName: "square", fontSize: 11.5)
         registerHelp(noneBtn, "Uncheck all Batch checkboxes across every library.")
         checkBarBg.addSubview(noneBtn)
 
         let missingLocalBtn = NSButton(title: "Tick Local", target: self, action: #selector(checkNeedsWithLocal))
-        missingLocalBtn.frame = NSRect(x: 230, y: 72, width: 108, height: 24)
+        missingLocalBtn.frame = NSRect(x: 240, y: 72, width: 112, height: 24)
         styleAppleButton(missingLocalBtn, symbolName: "photo", fontSize: 11.5)
         registerHelp(missingLocalBtn, "Automatically tick all visible [Local] libraries that have an image inside their own folder.")
         checkBarBg.addSubview(missingLocalBtn)
@@ -683,36 +861,45 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         checkedLabel = NSTextField(labelWithString: "0 Ticked")
         checkedLabel.font = NSFont.systemFont(ofSize: 11.5, weight: .bold)
         checkedLabel.alignment = .right
-        checkedLabel.frame = NSRect(x: 342, y: 75, width: 70, height: 18)
+        checkedLabel.frame = NSRect(x: 354, y: 75, width: 98, height: 18)
         registerHelp(checkedLabel, "Number of libraries currently ticked in the Batch column.")
         checkBarBg.addSubview(checkedLabel)
 
         let applyLocalBtn = NSButton(title: "Use Existing Art", target: self, action: #selector(applyLocalToChecked))
-        applyLocalBtn.frame = NSRect(x: 8, y: 40, width: 404, height: 26)
+        applyLocalBtn.frame = NSRect(x: 8, y: 40, width: 444, height: 26)
         styleAppleButton(applyLocalBtn, symbolName: "photo.on.rectangle", fontSize: 12)
         registerHelp(applyLocalBtn, "For every ticked library, install the image already inside that library's own folder into NI Resources.")
         checkBarBg.addSubview(applyLocalBtn)
 
         let applyStagedBtn = NSButton(title: "Apply Search Result to All", target: self, action: #selector(applyStagedToChecked))
-        applyStagedBtn.frame = NSRect(x: 8, y: 8, width: 404, height: 26)
+        applyStagedBtn.frame = NSRect(x: 8, y: 8, width: 444, height: 26)
         styleAppleButton(applyStagedBtn, symbolName: "doc.on.doc", fontSize: 12)
         registerHelp(applyStagedBtn, "Copy the single image currently shown in the right-hand preview pane to every ticked library.")
         checkBarBg.addSubview(applyStagedBtn)
 
         titleLabel = NSTextField(labelWithString: "Select a Kontakt Libraries Folder")
         titleLabel.font = NSFont.systemFont(ofSize: 19, weight: .bold)
-        titleLabel.frame = NSRect(x: 454, y: 634, width: 930, height: 26)
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.frame = NSRect(x: 486, y: 642, width: 780, height: 26)
         titleLabel.autoresizingMask = [.minYMargin]
         workspaceContainer.addSubview(titleLabel)
+
+        bundleNoteLabel = NSTextField(labelWithString: "")
+        bundleNoteLabel.font = NSFont.systemFont(ofSize: 11.5, weight: .regular)
+        bundleNoteLabel.lineBreakMode = .byTruncatingTail
+        bundleNoteLabel.frame = NSRect(x: 1272, y: 645, width: 124, height: 20)
+        bundleNoteLabel.autoresizingMask = [.minYMargin]
+        bundleNoteLabel.isHidden = true
+        workspaceContainer.addSubview(bundleNoteLabel)
 
         metaLabel = NSTextField(labelWithString: "")
         metaLabel.font = NSFont.systemFont(ofSize: 12)
         metaLabel.lineBreakMode = .byTruncatingMiddle
-        metaLabel.frame = NSRect(x: 454, y: 610, width: 930, height: 20)
+        metaLabel.frame = NSRect(x: 486, y: 619, width: 910, height: 19)
         metaLabel.autoresizingMask = [.minYMargin]
         workspaceContainer.addSubview(metaLabel)
 
-        searchField = NSTextField(frame: NSRect(x: 454, y: 572, width: 220, height: 24))
+        searchField = NSTextField(frame: NSRect(x: 486, y: 586, width: 228, height: 24))
         searchField.placeholderString = "Search terms (edit & search)..."
         searchField.target = self
         searchField.action = #selector(searchWebArtwork)
@@ -728,19 +915,19 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         )
         sizeFilterControl.selectedSegment = 0
         sizeFilterControl.segmentDistribution = .fit
-        sizeFilterControl.frame = NSRect(x: 680, y: 571, width: 162, height: 26)
+        sizeFilterControl.frame = NSRect(x: 722, y: 585, width: 162, height: 26)
         sizeFilterControl.autoresizingMask = [.minYMargin]
         registerHelp(sizeFilterControl, "Minimum image size filter: All, Medium (at least 600x400 px), or Large (at least 1100x700 px).")
         workspaceContainer.addSubview(sizeFilterControl)
 
         searchBtn = NSButton(title: "Search Web", target: self, action: #selector(searchWebArtwork))
-        searchBtn.frame = NSRect(x: 848, y: 569, width: 118, height: 30)
+        searchBtn.frame = NSRect(x: 890, y: 583, width: 126, height: 30)
         searchBtn.autoresizingMask = [.minYMargin]
         registerHelp(searchBtn, "Search the web in RAM with fast prefetching; changes to Search More to load additional unseen hits.")
         workspaceContainer.addSubview(searchBtn)
 
         resetSearchBtn = NSButton(title: "Reset Web Search", target: self, action: #selector(resetWebSearchClicked))
-        resetSearchBtn.frame = NSRect(x: 972, y: 569, width: 146, height: 30)
+        resetSearchBtn.frame = NSRect(x: 1022, y: 583, width: 146, height: 30)
         resetSearchBtn.autoresizingMask = [.minYMargin]
         resetSearchBtn.isEnabled = false
         styleAppleButton(resetSearchBtn, symbolName: "arrow.counterclockwise", fontSize: 11.5)
@@ -748,7 +935,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         workspaceContainer.addSubview(resetSearchBtn)
 
         prevResultBtn = NSButton(title: "", target: self, action: #selector(prevWebCandidate))
-        prevResultBtn.frame = NSRect(x: 1124, y: 569, width: 32, height: 30)
+        prevResultBtn.frame = NSRect(x: 1174, y: 583, width: 32, height: 30)
         prevResultBtn.autoresizingMask = [.minYMargin]
         prevResultBtn.isEnabled = false
         styleAppleButton(prevResultBtn, symbolName: "chevron.left", iconOnly: true)
@@ -756,7 +943,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         workspaceContainer.addSubview(prevResultBtn)
 
         nextResultBtn = NSButton(title: "", target: self, action: #selector(nextWebCandidate))
-        nextResultBtn.frame = NSRect(x: 1160, y: 569, width: 32, height: 30)
+        nextResultBtn.frame = NSRect(x: 1210, y: 583, width: 32, height: 30)
         nextResultBtn.autoresizingMask = [.minYMargin]
         nextResultBtn.isEnabled = false
         styleAppleButton(nextResultBtn, symbolName: "chevron.right", iconOnly: true)
@@ -766,67 +953,93 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         resultCounterLabel = NSTextField(labelWithString: "")
         resultCounterLabel.font = NSFont.systemFont(ofSize: 11)
         resultCounterLabel.alignment = .center
-        resultCounterLabel.frame = NSRect(x: 1196, y: 574, width: 42, height: 20)
+        resultCounterLabel.frame = NSRect(x: 1246, y: 588, width: 42, height: 20)
         resultCounterLabel.autoresizingMask = [.minYMargin]
         workspaceContainer.addSubview(resultCounterLabel)
 
         openBrowserBtn = NSButton(title: "Browser", target: self, action: #selector(openSearchInBrowser))
-        openBrowserBtn.frame = NSRect(x: 1244, y: 569, width: 102, height: 30)
+        openBrowserBtn.frame = NSRect(x: 1294, y: 583, width: 102, height: 30)
         openBrowserBtn.autoresizingMask = [.minYMargin]
         styleAppleButton(openBrowserBtn, symbolName: "safari", fontSize: 12)
         registerHelp(openBrowserBtn, "Open this image search in your default web browser so you can drag or save any image manually.")
         workspaceContainer.addSubview(openBrowserBtn)
 
-        tileCaption = NSTextField(labelWithString: "Browser Tile (500 x 260) — Drag an Image Onto the Box or Click Choose Image:")
+        corePreviewBoxBg = makeRowBanner(frame: NSRect(x: 486, y: 94, width: 524, height: 474))
+        corePreviewBoxBg.autoresizingMask = [.minYMargin]
+        workspaceContainer.addSubview(corePreviewBoxBg)
+
+        tileCaption = NSTextField(labelWithString: "Browser Tile (500 x 260) — Drag to Pan, Scroll to Zoom, or Drop Image:")
         tileCaption.font = NSFont.systemFont(ofSize: 12)
-        tileCaption.frame = NSRect(x: 454, y: 540, width: 548, height: 20)
+        tileCaption.frame = NSRect(x: 496, y: 538, width: 504, height: 20)
         tileCaption.autoresizingMask = [.minYMargin]
         workspaceContainer.addSubview(tileCaption)
 
-        tileView = NSImageView(frame: NSRect(x: 454, y: 242, width: 548, height: 292))
+        tileView = ArtworkPreviewView(frame: NSRect(x: 496, y: 279, width: 504, height: 253))
         tileView.imageScaling = .scaleAxesIndependently
         tileView.animates = false
         tileView.wantsLayer = true
         tileView.layer?.borderWidth = 1
         tileView.layer?.cornerRadius = 8.0
-        tileView.isEditable = true
+        tileView.isEditable = false
         tileView.autoresizingMask = [.minYMargin]
-        registerHelp(tileView, "Preview of the Kontakt browser tile. You can drag and drop any image file directly onto this box.")
+        tileView.onImageDropped = { [weak self] img, source, urlStr in
+            self?.handleDroppedImage(img, source: source, urlString: urlStr)
+        }
+        tileView.onPanDelta = { [weak self] dx, dy in
+            self?.panTileBy(dx: dx, dy: dy)
+        }
+        tileView.onZoomDelta = { [weak self] delta in
+            self?.adjustTileZoom(by: delta)
+        }
+        registerHelp(tileView, "Kontakt browser tile: drag & drop an image onto this box, drag with the mouse to pan/reposition, or scroll to zoom.")
         workspaceContainer.addSubview(tileView)
 
-        addTextPanelBg = makeRowBanner(frame: NSRect(x: 1014, y: 314, width: 382, height: 234))
+        tileLockBadge = NSTextField(labelWithString: "🔒 LOCKED")
+        tileLockBadge.font = NSFont.systemFont(ofSize: 11.5, weight: .bold)
+        tileLockBadge.textColor = .white
+        tileLockBadge.backgroundColor = NSColor.black.withAlphaComponent(0.72)
+        tileLockBadge.drawsBackground = true
+        tileLockBadge.alignment = .center
+        tileLockBadge.frame = NSRect(x: 910, y: 500, width: 82, height: 24)
+        tileLockBadge.wantsLayer = true
+        tileLockBadge.layer?.cornerRadius = 5.0
+        tileLockBadge.autoresizingMask = [.minYMargin]
+        tileLockBadge.isHidden = true
+        workspaceContainer.addSubview(tileLockBadge)
+
+        addTextPanelBg = makeRowBanner(frame: NSRect(x: 1018, y: 338, width: 378, height: 230))
         addTextPanelBg.autoresizingMask = [.minYMargin]
         workspaceContainer.addSubview(addTextPanelBg)
 
         addTextHeadline = NSTextField(labelWithString: "Add Library Title to Picture")
         addTextHeadline.font = NSFont.systemFont(ofSize: 13, weight: .bold)
-        addTextHeadline.frame = NSRect(x: 12, y: 204, width: 358, height: 20)
+        addTextHeadline.frame = NSRect(x: 12, y: 201, width: 354, height: 20)
         addTextPanelBg.addSubview(addTextHeadline)
 
         applyToLabel = NSTextField(labelWithString: "Apply to...")
         applyToLabel.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
-        applyToLabel.frame = NSRect(x: 12, y: 173, width: 82, height: 20)
+        applyToLabel.frame = NSRect(x: 12, y: 171, width: 82, height: 20)
         addTextPanelBg.addSubview(applyToLabel)
 
         scopeTileToggleBtn = NSButton(title: "Tile", target: self, action: #selector(selectScopeTile))
         scopeTileToggleBtn.setButtonType(.toggle)
-        scopeTileToggleBtn.frame = NSRect(x: 96, y: 170, width: 88, height: 26)
+        scopeTileToggleBtn.frame = NSRect(x: 96, y: 168, width: 88, height: 25)
         registerHelp(scopeTileToggleBtn, "Select Tile preview to edit/preview text on the tile without altering a previously finalised banner.")
         addTextPanelBg.addSubview(scopeTileToggleBtn)
 
         scopeBannerToggleBtn = NSButton(title: "Banner", target: self, action: #selector(selectScopeBanner))
         scopeBannerToggleBtn.setButtonType(.toggle)
-        scopeBannerToggleBtn.frame = NSRect(x: 190, y: 170, width: 88, height: 26)
+        scopeBannerToggleBtn.frame = NSRect(x: 190, y: 168, width: 88, height: 25)
         registerHelp(scopeBannerToggleBtn, "Select Banner preview to edit/preview text on the banner without altering a previously finalised tile.")
         addTextPanelBg.addSubview(scopeBannerToggleBtn)
 
         scopeAllToggleBtn = NSButton(title: "All", target: self, action: #selector(selectScopeAll))
         scopeAllToggleBtn.setButtonType(.toggle)
-        scopeAllToggleBtn.frame = NSRect(x: 284, y: 170, width: 86, height: 26)
+        scopeAllToggleBtn.frame = NSRect(x: 284, y: 168, width: 82, height: 25)
         registerHelp(scopeAllToggleBtn, "Select All to apply and preview text changes on both Tile and Banner.")
         addTextPanelBg.addSubview(scopeAllToggleBtn)
 
-        printTitleField = NSTextField(frame: NSRect(x: 12, y: 134, width: 358, height: 24))
+        printTitleField = NSTextField(frame: NSRect(x: 12, y: 134, width: 354, height: 24))
         printTitleField.placeholderString = "Optional print text (click Finalise to enable)..."
         printTitleField.target = self
         printTitleField.action = #selector(liveOverlaySettingsChanged)
@@ -851,21 +1064,47 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         registerHelp(fontSizePopup, "Choose print size starting at 34 pt and going higher; updates the selected preview immediately.")
         addTextPanelBg.addSubview(fontSizePopup)
 
-        fontFamilyPopup = NSPopUpButton(frame: NSRect(x: 136, y: 98, width: 234, height: 26), pullsDown: false)
-        fontFamilyPopup.addItems(withTitles: [
-            "Arial Bold",
+        fontFamilyPopup = NSPopUpButton(frame: NSRect(x: 136, y: 98, width: 230, height: 26), pullsDown: false)
+        let candidateFonts = [
+            "American Typewriter",
             "Arial",
-            "Helvetica Neue Bold",
-            "Futura Bold",
-            "Avenir Next Bold",
+            "Avenir Next",
+            "Baskerville",
+            "Brush Script MT",
+            "Chalkboard SE",
+            "Comic Sans MS",
+            "Copperplate",
+            "Courier New",
+            "Didot",
+            "Futura",
+            "Georgia",
+            "Gill Sans",
+            "Helvetica Neue",
             "Impact",
-            "Georgia Bold"
-        ])
-        fontFamilyPopup.selectItem(at: 0)
+            "Marker Felt",
+            "Optima",
+            "Papyrus",
+            "Snell Roundhand",
+            "Trebuchet MS",
+            "Zapfino"
+        ]
+        let installedFamilies = Set(NSFontManager.shared.availableFontFamilies)
+        var filteredFonts = candidateFonts.filter { name in
+            installedFamilies.contains(name) || NSFont(name: name, size: 14) != nil
+        }
+        // Always include a dedicated Pixel (Retro) option (uses installed pixel font if present, or crisp pixel-art rendering)
+        filteredFonts.append("Pixel (Retro)")
+        filteredFonts.sort { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+        fontFamilyPopup.addItems(withTitles: filteredFonts)
+        if fontFamilyPopup.itemTitles.contains("Helvetica Neue") {
+            fontFamilyPopup.selectItem(withTitle: "Helvetica Neue")
+        } else {
+            fontFamilyPopup.selectItem(at: 0)
+        }
         fontFamilyPopup.font = NSFont.systemFont(ofSize: 11.5)
         fontFamilyPopup.target = self
         fontFamilyPopup.action = #selector(liveOverlaySettingsChanged)
-        registerHelp(fontFamilyPopup, "Choose font typeface; updates the selected preview immediately.")
+        registerHelp(fontFamilyPopup, "Choose base font family (use Bold and Italic toggles below to style weight and slant).")
         addTextPanelBg.addSubview(fontFamilyPopup)
 
         revertOriginalBtn = NSButton(title: "Revert to Original", target: self, action: #selector(revertOverlayToOriginal))
@@ -874,68 +1113,179 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         registerHelp(revertOriginalBtn, "Clear text overlay for the currently selected 'Apply to...' target (Tile, Banner, or All).")
         addTextPanelBg.addSubview(revertOriginalBtn)
 
-        finaliseOverlayBtn = NSButton(title: "Finalise", target: self, action: #selector(finaliseTextOverlay))
-        finaliseOverlayBtn.frame = NSRect(x: 194, y: 14, width: 176, height: 30)
-        registerHelp(finaliseOverlayBtn, "Finalise the current preview state into RAM so Save buttons include the text overlay.")
+        boldToggleBtn = NSButton(title: "Bold", target: self, action: #selector(toggleOverlayBold))
+        boldToggleBtn.setButtonType(.toggle)
+        boldToggleBtn.state = .on
+        boldToggleBtn.frame = NSRect(x: 12, y: 58, width: 170, height: 24)
+        registerHelp(boldToggleBtn, "Toggle Bold weight for the library title overlay.")
+        addTextPanelBg.addSubview(boldToggleBtn)
+
+        italicToggleBtn = NSButton(title: "Italic", target: self, action: #selector(toggleOverlayItalic))
+        italicToggleBtn.setButtonType(.toggle)
+        italicToggleBtn.state = .off
+        italicToggleBtn.frame = NSRect(x: 192, y: 58, width: 174, height: 24)
+        registerHelp(italicToggleBtn, "Toggle Italic slant for the library title overlay.")
+        addTextPanelBg.addSubview(italicToggleBtn)
+
+        finaliseOverlayBtn = NSButton(title: "Burn Text to Pic", target: self, action: #selector(finaliseTextOverlay))
+        finaliseOverlayBtn.frame = NSRect(x: 194, y: 14, width: 172, height: 30)
+        registerHelp(finaliseOverlayBtn, "Burn the current text overlay into the preview in RAM so Save buttons write it to disk.")
         addTextPanelBg.addSubview(finaliseOverlayBtn)
 
-        saveThumbOnlyBtn = NSButton(title: "Save Thumbnail Only", target: self, action: #selector(saveThumbnailOnly))
-        saveThumbOnlyBtn.frame = NSRect(x: 1014, y: 262, width: 205, height: 34)
+        let tileZoomCaption = NSTextField(labelWithString: "Tile Zoom:")
+        tileZoomCaption.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+        tileZoomCaption.frame = NSRect(x: 496, y: 251, width: 64, height: 18)
+        tileZoomCaption.autoresizingMask = [.minYMargin]
+        workspaceContainer.addSubview(tileZoomCaption)
+
+        tileZoomSlider = NSSlider(value: 1.0, minValue: 1.0, maxValue: 3.0, target: self, action: #selector(tileZoomChanged(_:)))
+        tileZoomSlider.frame = NSRect(x: 564, y: 250, width: 210, height: 20)
+        tileZoomSlider.autoresizingMask = [.minYMargin]
+        registerHelp(tileZoomSlider, "Zoom in on the Tile artwork (100%–300%) and drag inside the Tile box to position.")
+        workspaceContainer.addSubview(tileZoomSlider)
+
+        tileZoomLabel = NSTextField(labelWithString: "100%")
+        tileZoomLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        tileZoomLabel.alignment = .right
+        tileZoomLabel.frame = NSRect(x: 778, y: 251, width: 42, height: 18)
+        tileZoomLabel.autoresizingMask = [.minYMargin]
+        workspaceContainer.addSubview(tileZoomLabel)
+
+        resetTileViewBtn = NSButton(title: "Reset", target: self, action: #selector(resetTileFraming))
+        resetTileViewBtn.frame = NSRect(x: 824, y: 248, width: 56, height: 24)
+        resetTileViewBtn.autoresizingMask = [.minYMargin]
+        styleAppleButton(resetTileViewBtn, fontSize: 11)
+        registerHelp(resetTileViewBtn, "Reset Tile zoom and pan position back to 100% centered.")
+        workspaceContainer.addSubview(resetTileViewBtn)
+
+        lockTileBtn = NSButton(title: "Lock Tile", target: self, action: #selector(toggleLockTile))
+        lockTileBtn.frame = NSRect(x: 886, y: 248, width: 114, height: 24)
+        lockTileBtn.autoresizingMask = [.minYMargin]
+        styleAppleButton(lockTileBtn, symbolName: "lock.open", fontSize: 11, weight: .semibold)
+        registerHelp(lockTileBtn, "Lock or unlock the Tile slot so search, drag/drop, and text overlays keep or update it.")
+        workspaceContainer.addSubview(lockTileBtn)
+
+        saveThumbOnlyBtn = NSButton(title: "Save Tile Only", target: self, action: #selector(saveThumbnailOnly))
+        saveThumbOnlyBtn.frame = NSRect(x: 1018, y: 294, width: 378, height: 32)
         saveThumbOnlyBtn.autoresizingMask = [.minYMargin]
-        registerHelp(saveThumbOnlyBtn, "Writes only the thumbnail files (MST_artwork.png and MST_plugin.png) to NI Resources.")
+        registerHelp(saveThumbOnlyBtn, "Writes only the tile files (MST_artwork.png and MST_plugin.png) to NI Resources.")
         workspaceContainer.addSubview(saveThumbOnlyBtn)
 
         bannerCaption = NSTextField(labelWithString: "NKS2 Hardware Banner (1280 x 152 Preview):")
         bannerCaption.font = NSFont.systemFont(ofSize: 12)
-        bannerCaption.frame = NSRect(x: 454, y: 208, width: 548, height: 20)
+        bannerCaption.frame = NSRect(x: 496, y: 217, width: 504, height: 20)
         bannerCaption.autoresizingMask = [.minYMargin]
         workspaceContainer.addSubview(bannerCaption)
 
-        bannerView = NSImageView(frame: NSRect(x: 454, y: 158, width: 548, height: 44))
+        bannerView = ArtworkPreviewView(frame: NSRect(x: 496, y: 168, width: 504, height: 44))
         bannerView.imageScaling = .scaleAxesIndependently
+        bannerView.animates = false
         bannerView.wantsLayer = true
         bannerView.layer?.borderWidth = 1
         bannerView.layer?.cornerRadius = 8.0
+        bannerView.isEditable = false
         bannerView.autoresizingMask = [.minYMargin]
-        registerHelp(bannerView, "Preview of the 1280 x 152 NKS2 hardware banner generated automatically from the staged image.")
+        bannerView.onImageDropped = { [weak self] img, source, urlStr in
+            self?.handleDroppedImage(img, source: source, urlString: urlStr)
+        }
+        bannerView.onPanDelta = { [weak self] dx, dy in
+            self?.panBannerBy(dx: dx, dy: dy)
+        }
+        bannerView.onZoomDelta = { [weak self] delta in
+            self?.adjustBannerZoom(by: delta)
+        }
+        registerHelp(bannerView, "1280 x 152 NKS2 hardware banner: drag & drop an image onto this box, drag with the mouse to pan/reposition, or scroll to zoom.")
         workspaceContainer.addSubview(bannerView)
 
+        bannerLockBadge = NSTextField(labelWithString: "🔒 LOCKED")
+        bannerLockBadge.font = NSFont.systemFont(ofSize: 10.5, weight: .bold)
+        bannerLockBadge.textColor = .white
+        bannerLockBadge.backgroundColor = NSColor.black.withAlphaComponent(0.75)
+        bannerLockBadge.drawsBackground = true
+        bannerLockBadge.alignment = .center
+        bannerLockBadge.frame = NSRect(x: 912, y: 178, width: 80, height: 22)
+        bannerLockBadge.wantsLayer = true
+        bannerLockBadge.layer?.cornerRadius = 4.0
+        bannerLockBadge.autoresizingMask = [.minYMargin]
+        bannerLockBadge.isHidden = true
+        workspaceContainer.addSubview(bannerLockBadge)
+
+        let bannerZoomCaption = NSTextField(labelWithString: "Banner Zoom:")
+        bannerZoomCaption.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+        bannerZoomCaption.frame = NSRect(x: 496, y: 141, width: 76, height: 18)
+        bannerZoomCaption.autoresizingMask = [.minYMargin]
+        workspaceContainer.addSubview(bannerZoomCaption)
+
+        bannerZoomSlider = NSSlider(value: 1.0, minValue: 1.0, maxValue: 3.0, target: self, action: #selector(bannerZoomChanged(_:)))
+        bannerZoomSlider.frame = NSRect(x: 576, y: 140, width: 198, height: 20)
+        bannerZoomSlider.autoresizingMask = [.minYMargin]
+        registerHelp(bannerZoomSlider, "Zoom in on the Banner artwork (100%–300%) and drag inside the Banner box to position.")
+        workspaceContainer.addSubview(bannerZoomSlider)
+
+        bannerZoomLabel = NSTextField(labelWithString: "100%")
+        bannerZoomLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        bannerZoomLabel.alignment = .right
+        bannerZoomLabel.frame = NSRect(x: 778, y: 141, width: 42, height: 18)
+        bannerZoomLabel.autoresizingMask = [.minYMargin]
+        workspaceContainer.addSubview(bannerZoomLabel)
+
+        resetBannerViewBtn = NSButton(title: "Reset", target: self, action: #selector(resetBannerFraming))
+        resetBannerViewBtn.frame = NSRect(x: 824, y: 138, width: 56, height: 24)
+        resetBannerViewBtn.autoresizingMask = [.minYMargin]
+        styleAppleButton(resetBannerViewBtn, fontSize: 11)
+        registerHelp(resetBannerViewBtn, "Reset Banner zoom and pan position back to 100% centered.")
+        workspaceContainer.addSubview(resetBannerViewBtn)
+
+        lockBannerBtn = NSButton(title: "Lock Banner", target: self, action: #selector(toggleLockBanner))
+        lockBannerBtn.frame = NSRect(x: 886, y: 138, width: 114, height: 24)
+        lockBannerBtn.autoresizingMask = [.minYMargin]
+        styleAppleButton(lockBannerBtn, symbolName: "lock.open", fontSize: 11, weight: .semibold)
+        registerHelp(lockBannerBtn, "Lock or unlock the Banner slot so search, drag/drop, and text overlays keep or update it.")
+        workspaceContainer.addSubview(lockBannerBtn)
+
         saveBannerOnlyBtn = NSButton(title: "Save Banner Only", target: self, action: #selector(saveBannerOnly))
-        saveBannerOnlyBtn.frame = NSRect(x: 1014, y: 163, width: 205, height: 34)
+        saveBannerOnlyBtn.frame = NSRect(x: 1018, y: 168, width: 378, height: 32)
         saveBannerOnlyBtn.autoresizingMask = [.minYMargin]
         registerHelp(saveBannerOnlyBtn, "Writes only NKS2_hardware_banner.png to NI Resources.")
         workspaceContainer.addSubview(saveBannerOnlyBtn)
 
         let chooseImgBtn = NSButton(title: "Choose Image...", target: self, action: #selector(chooseImage))
-        chooseImgBtn.frame = NSRect(x: 454, y: 112, width: 155, height: 32)
+        chooseImgBtn.frame = NSRect(x: 496, y: 103, width: 165, height: 30)
         chooseImgBtn.autoresizingMask = [.minYMargin]
         styleAppleButton(chooseImgBtn, symbolName: "photo.badge.plus")
         registerHelp(chooseImgBtn, "Pick an image file (PNG, JPG, WebP, BMP) from your Mac to preview for the selected library.")
         workspaceContainer.addSubview(chooseImgBtn)
 
+        hiResToggleBtn = NSButton(title: "HiRes Scale: ON", target: self, action: #selector(toggleHiResScale))
+        hiResToggleBtn.frame = NSRect(x: 669, y: 103, width: 148, height: 30)
+        hiResToggleBtn.autoresizingMask = [.minYMargin]
+        styleAppleButton(hiResToggleBtn, symbolName: "sparkles", fontSize: 12, weight: .semibold)
+        registerHelp(hiResToggleBtn, "Upscale and sharpen low-resolution or soft source images so tiles and banners look crisp.")
+        workspaceContainer.addSubview(hiResToggleBtn)
+
         saveBtn = NSButton(title: "Save Both to Library", target: self, action: #selector(saveSelected))
-        saveBtn.frame = NSRect(x: 617, y: 112, width: 205, height: 32)
+        saveBtn.frame = NSRect(x: 1018, y: 94, width: 378, height: 32)
         saveBtn.autoresizingMask = [.minYMargin]
         registerHelp(saveBtn, "Writes MST_artwork, MST_plugin & NKS2 banner to /Users/Shared/NI Resources/image/<Library> (auto-backs up previous files).")
         workspaceContainer.addSubview(saveBtn)
 
-        historyBarBg = makeRowBanner(frame: NSRect(x: 454, y: 58, width: 942, height: 40))
+        historyBarBg = makeRowBanner(frame: NSRect(x: 486, y: 46, width: 910, height: 38))
         historyBarBg.autoresizingMask = [.minYMargin]
         workspaceContainer.addSubview(historyBarBg)
 
         let undoBtn = NSButton(title: "Restore Backup", target: self, action: #selector(restoreBackup))
-        undoBtn.frame = NSRect(x: 8, y: 5, width: 152, height: 30)
+        undoBtn.frame = NSRect(x: 8, y: 4, width: 152, height: 30)
         styleAppleButton(undoBtn, symbolName: "clock.arrow.circlepath")
         registerHelp(undoBtn, "Revert the currently highlighted library's artwork back to its most recent snapshot in _backups.")
         historyBarBg.addSubview(undoBtn)
 
         let logBtn = NSButton(title: "Altered Log", target: self, action: #selector(showAlteredLog))
-        logBtn.frame = NSRect(x: 168, y: 5, width: 130, height: 30)
+        logBtn.frame = NSRect(x: 168, y: 4, width: 130, height: 30)
         styleAppleButton(logBtn, symbolName: "list.bullet.rectangle")
         registerHelp(logBtn, "View or copy the session log of all libraries whose artwork was saved or batch-updated.")
         historyBarBg.addSubview(logBtn)
 
-        urlBarBg = makeRowBanner(frame: NSRect(x: 454, y: 18, width: 942, height: 28))
+        urlBarBg = makeRowBanner(frame: NSRect(x: 486, y: 10, width: 910, height: 28))
         urlBarBg.autoresizingMask = [.width, .maxYMargin]
         workspaceContainer.addSubview(urlBarBg)
 
@@ -948,13 +1298,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         fileUrlField.font = NSFont.systemFont(ofSize: 11)
         fileUrlField.lineBreakMode = .byTruncatingMiddle
         fileUrlField.isSelectable = true
-        fileUrlField.frame = NSRect(x: 44, y: 5, width: 768, height: 18)
+        fileUrlField.frame = NSRect(x: 44, y: 5, width: 748, height: 18)
         fileUrlField.autoresizingMask = [.width]
         registerHelp(fileUrlField, "URL or file path of the currently staged image or selected NI library resource.")
         urlBarBg.addSubview(fileUrlField)
 
         copyUrlBtn = NSButton(title: "Copy URL", target: self, action: #selector(copyActiveURL))
-        copyUrlBtn.frame = NSRect(x: 818, y: 2, width: 116, height: 24)
+        copyUrlBtn.frame = NSRect(x: 798, y: 2, width: 104, height: 24)
         copyUrlBtn.autoresizingMask = [.minXMargin]
         styleAppleButton(copyUrlBtn, symbolName: "doc.on.clipboard", fontSize: 11, weight: .medium)
         registerHelp(copyUrlBtn, "Copy the displayed file or image URL to the clipboard.")
@@ -1134,19 +1484,24 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
 1. First choose your library folder using the "Select Libraries Folder..." button on top, then the app scans for Kontakt libraries while skipping sample folders.
 2. Then search the web for pictures (or pick/drop your own image) using the search function below the large library title, and step through results with the arrows or Search More.
 3. Add a title using the "Add Library Title to Picture" box if you want text on the artwork, pick Tile, Banner, or All under "Apply to...", and click Finalise to lock it into the preview.
-4. Save either the thumbnail only (blue), the banner only (green), or both to the library (red).
+4. Save either the tile only (blue), the banner only (green), or both to the library (red).
 
 """, attributes: bodyAttrs))
 
             out.append(NSAttributedString(string: "Extended Functions\n", attributes: sectionAttrs))
             out.append(NSAttributedString(string: """
 • Filter List (All / Local / New / OK): Show all scanned libraries, only libraries that already have an image in their own folder ([Local]), libraries still missing artwork ([New]), or libraries already set up in NI Resources ([OK]).
-• Web Size Filter (All / Medium / Large): Filter web search results by minimum image size so you can skip small pictures when you want sharper artwork.
-• HiRes Scale: Smoothly upscales and sharpens soft or smaller source images so tiles and banners look cleaner.
-• Revert to Original: Clears any text overlay on the selected target (Tile, Banner, or All) and brings back the clean picture.
-• Batch Processing: Tick libraries in the Batch column, then apply existing folder art or the current staged image to all ticked libraries at once.
-• Restore Backup & Altered Log: Undo the last artwork save for the selected library from _backups, or view and copy a list of everything changed in this session.
-• Export Vendor CSV & Copy URL: Save a spreadsheet of your scanned libraries and vendor folders, or copy the current image path/URL with one click.
+• Bundle Folder Marker (*): An asterisk (*) next to a library name marks a bundle-only folder (.nkr/.nkc without .nki/.nkm/.nkb in the scan), shown with a short "(* bundle folder)" note beside the title.
+• Web Search, Search More, Reset Web Search & Browser: Search web images into RAM, click Search More for additional hits, step through hits with the left/right arrows, click Reset Web Search to clear temporary RAM hits and restore the library's own preview, or click Browser to open the search in your default browser.
+• Web Size Filter (All / Medium / Large): Filter web search results by minimum image size (All, Medium >= 600x400 px, or Large >= 1100x700 px).
+• Drag-and-Drop, Pan, Zoom & Reset: Drag an image file or web image onto the Tile or Banner box, drag inside a preview to pan/reposition, scroll or use the Zoom sliders (100%–300%) to zoom, and click Reset to return to 100% centered.
+• Lock Tile & Lock Banner: Lock a slot so new searches, dropped images, or framing/overlay updates leave that preview untouched (shown with a LOCKED badge in the UI; never saved to disk).
+• Title Overlay Styling (Apply to, Font Size, Font Family, Bold, Italic & Burn Text to Pic): Choose Tile, Banner, or All under "Apply to...", set print size (starting at 34 pt), pick a font typeface, toggle Bold or Italic, click Revert to Original to clear text on the active target, and click Burn Text to Pic to commit the overlay into the preview before saving.
+• Batch Processing (Tick Shown, Clear Ticks, Tick Local, Use Existing Art & Apply Search Result to All): Quickly mark rows in the Batch column, then apply existing folder art or the staged preview to all ticked libraries at once.
+• Restore Backup & Altered Log: Undo the last artwork save for the selected library from _backups, or view and copy the session log of changed libraries.
+• Folder Mode Toggle (Parent / Single Library): Automatically set to 'Parent' to scan a parent folder for libraries; click to switch to 'Single Library' to load one library folder directly.
+• Scan Depth (- / Scan Depth: N / +): Adjust how many subfolder levels deep (1–10) the scanner searches below your selected root folder; if a folder is already loaded, changing depth rescans automatically.
+• HiRes Scale, Export Vendor CSV & Copy URL: Toggle Lanczos upscaling and sharpening, export a CSV of scanned libraries and vendor folders, or copy the current file/image URL with one click.
 • Day Mode / Night Mode: Switch between light and dark colors whenever you like, and click Back to Work View above to return to your libraries.
 """, attributes: bodyAttrs))
         }
@@ -1156,25 +1511,17 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
 
     private func updateSearchButtonSymbol(isSearchingMore: Bool) {
         let darkBlue = primaryDarkBlueColors()
-        if isSearchingMore {
-            styleColoredActionButton(
-                searchBtn,
-                title: "Search More",
-                symbolName: "plus.magnifyingglass",
-                bgColor: darkBlue.bg,
-                borderColor: darkBlue.border,
-                fontSize: 12.0
-            )
-        } else {
-            styleColoredActionButton(
-                searchBtn,
-                title: "Search Web",
-                symbolName: "magnifyingglass",
-                bgColor: darkBlue.bg,
-                borderColor: darkBlue.border,
-                fontSize: 12.0
-            )
-        }
+        let btnTitle = isSearchingMore ? "Search More" : "Search Web"
+        let symName = isSearchingMore ? "plus.magnifyingglass" : "magnifyingglass"
+        searchBtn.title = btnTitle
+        styleColoredActionButton(
+            searchBtn,
+            title: btnTitle,
+            symbolName: symName,
+            bgColor: darkBlue.bg,
+            borderColor: darkBlue.border,
+            fontSize: 12.0
+        )
     }
 
     @objc func toggleHiResScale() {
@@ -1200,26 +1547,34 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             }
             rootContainer.layer?.backgroundColor = NSColor(calibratedRed: 0.11, green: 0.12, blue: 0.15, alpha: 1.0).cgColor
 
-            topBarBg.layer?.backgroundColor = NSColor(calibratedRed: 0.16, green: 0.21, blue: 0.29, alpha: 1.0).cgColor
-            topBarBg.layer?.borderColor = NSColor.systemBlue.withAlphaComponent(0.45).cgColor
+            let nightPanelBg = NSColor(calibratedRed: 0.155, green: 0.185, blue: 0.235, alpha: 1.0).cgColor
+            let nightPanelBorder = NSColor(calibratedRed: 0.32, green: 0.44, blue: 0.60, alpha: 0.45).cgColor
+            let nightCoreBg = NSColor(calibratedWhite: 0.175, alpha: 1.0).cgColor
+            let nightCoreBorder = NSColor.white.withAlphaComponent(0.16).cgColor
 
-            filterBarBg.layer?.backgroundColor = NSColor(calibratedRed: 0.15, green: 0.24, blue: 0.25, alpha: 1.0).cgColor
-            filterBarBg.layer?.borderColor = NSColor.systemTeal.withAlphaComponent(0.45).cgColor
+            topBarBg.layer?.backgroundColor = nightPanelBg
+            topBarBg.layer?.borderColor = nightPanelBorder
 
-            checkBarBg.layer?.backgroundColor = NSColor(calibratedRed: 0.19, green: 0.18, blue: 0.28, alpha: 1.0).cgColor
-            checkBarBg.layer?.borderColor = NSColor.systemIndigo.withAlphaComponent(0.45).cgColor
+            filterBarBg.layer?.backgroundColor = nightPanelBg
+            filterBarBg.layer?.borderColor = nightPanelBorder
 
-            addTextPanelBg.layer?.backgroundColor = NSColor(calibratedRed: 0.16, green: 0.20, blue: 0.27, alpha: 1.0).cgColor
-            addTextPanelBg.layer?.borderColor = NSColor.systemBlue.withAlphaComponent(0.40).cgColor
+            checkBarBg.layer?.backgroundColor = nightPanelBg
+            checkBarBg.layer?.borderColor = nightPanelBorder
 
-            historyBarBg.layer?.backgroundColor = NSColor(calibratedRed: 0.17, green: 0.18, blue: 0.22, alpha: 1.0).cgColor
-            historyBarBg.layer?.borderColor = NSColor.white.withAlphaComponent(0.20).cgColor
+            corePreviewBoxBg.layer?.backgroundColor = nightCoreBg
+            corePreviewBoxBg.layer?.borderColor = nightCoreBorder
 
-            urlBarBg.layer?.backgroundColor = NSColor(calibratedRed: 0.15, green: 0.19, blue: 0.24, alpha: 1.0).cgColor
-            urlBarBg.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
+            addTextPanelBg.layer?.backgroundColor = nightPanelBg
+            addTextPanelBg.layer?.borderColor = nightPanelBorder
 
-            helpBarBg.layer?.backgroundColor = NSColor(calibratedRed: 0.22, green: 0.20, blue: 0.14, alpha: 1.0).cgColor
-            helpBarBg.layer?.borderColor = NSColor.systemYellow.withAlphaComponent(0.35).cgColor
+            historyBarBg.layer?.backgroundColor = nightCoreBg
+            historyBarBg.layer?.borderColor = nightCoreBorder
+
+            urlBarBg.layer?.backgroundColor = nightCoreBg
+            urlBarBg.layer?.borderColor = nightCoreBorder
+
+            helpBarBg.layer?.backgroundColor = NSColor(calibratedRed: 0.21, green: 0.19, blue: 0.14, alpha: 1.0).cgColor
+            helpBarBg.layer?.borderColor = NSColor.systemYellow.withAlphaComponent(0.32).cgColor
 
             tileView.layer?.backgroundColor = NSColor(calibratedRed: 0.15, green: 0.16, blue: 0.20, alpha: 1.0).cgColor
             tileView.layer?.borderColor = NSColor.white.withAlphaComponent(0.20).cgColor
@@ -1229,6 +1584,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             let primaryText = NSColor.white.withAlphaComponent(0.94)
             let secondaryText = NSColor.white.withAlphaComponent(0.70)
             titleLabel.textColor = primaryText
+            bundleNoteLabel?.textColor = NSColor(calibratedWhite: 0.62, alpha: 1.0)
+            scanDepthLabel?.textColor = primaryText
+            scanAsLabel?.textColor = primaryText
             filterTitle.textColor = primaryText
             addTextHeadline.textColor = primaryText
             applyToLabel.textColor = primaryText
@@ -1252,26 +1610,34 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             }
             rootContainer.layer?.backgroundColor = NSColor(calibratedWhite: 0.93, alpha: 1.0).cgColor
 
-            topBarBg.layer?.backgroundColor = NSColor(calibratedRed: 0.84, green: 0.89, blue: 0.96, alpha: 1.0).cgColor
-            topBarBg.layer?.borderColor = NSColor(calibratedRed: 0.62, green: 0.74, blue: 0.88, alpha: 1.0).cgColor
+            let dayPanelBg = NSColor(calibratedRed: 0.885, green: 0.912, blue: 0.952, alpha: 1.0).cgColor
+            let dayPanelBorder = NSColor(calibratedRed: 0.68, green: 0.75, blue: 0.85, alpha: 1.0).cgColor
+            let dayCoreBg = NSColor(calibratedWhite: 0.958, alpha: 1.0).cgColor
+            let dayCoreBorder = NSColor(calibratedWhite: 0.77, alpha: 1.0).cgColor
 
-            filterBarBg.layer?.backgroundColor = NSColor(calibratedRed: 0.84, green: 0.93, blue: 0.92, alpha: 1.0).cgColor
-            filterBarBg.layer?.borderColor = NSColor(calibratedRed: 0.60, green: 0.80, blue: 0.78, alpha: 1.0).cgColor
+            topBarBg.layer?.backgroundColor = dayPanelBg
+            topBarBg.layer?.borderColor = dayPanelBorder
 
-            checkBarBg.layer?.backgroundColor = NSColor(calibratedRed: 0.87, green: 0.86, blue: 0.96, alpha: 1.0).cgColor
-            checkBarBg.layer?.borderColor = NSColor(calibratedRed: 0.68, green: 0.66, blue: 0.86, alpha: 1.0).cgColor
+            filterBarBg.layer?.backgroundColor = dayPanelBg
+            filterBarBg.layer?.borderColor = dayPanelBorder
 
-            addTextPanelBg.layer?.backgroundColor = NSColor(calibratedRed: 0.86, green: 0.91, blue: 0.97, alpha: 1.0).cgColor
-            addTextPanelBg.layer?.borderColor = NSColor(calibratedRed: 0.64, green: 0.76, blue: 0.90, alpha: 1.0).cgColor
+            checkBarBg.layer?.backgroundColor = dayPanelBg
+            checkBarBg.layer?.borderColor = dayPanelBorder
 
-            historyBarBg.layer?.backgroundColor = NSColor(calibratedWhite: 0.88, alpha: 1.0).cgColor
-            historyBarBg.layer?.borderColor = NSColor(calibratedWhite: 0.75, alpha: 1.0).cgColor
+            corePreviewBoxBg.layer?.backgroundColor = dayCoreBg
+            corePreviewBoxBg.layer?.borderColor = dayCoreBorder
 
-            urlBarBg.layer?.backgroundColor = NSColor(calibratedWhite: 0.90, alpha: 1.0).cgColor
-            urlBarBg.layer?.borderColor = NSColor(calibratedWhite: 0.76, alpha: 1.0).cgColor
+            addTextPanelBg.layer?.backgroundColor = dayPanelBg
+            addTextPanelBg.layer?.borderColor = dayPanelBorder
 
-            helpBarBg.layer?.backgroundColor = NSColor(calibratedRed: 0.97, green: 0.94, blue: 0.82, alpha: 1.0).cgColor
-            helpBarBg.layer?.borderColor = NSColor(calibratedRed: 0.82, green: 0.75, blue: 0.50, alpha: 1.0).cgColor
+            historyBarBg.layer?.backgroundColor = dayCoreBg
+            historyBarBg.layer?.borderColor = dayCoreBorder
+
+            urlBarBg.layer?.backgroundColor = dayCoreBg
+            urlBarBg.layer?.borderColor = dayCoreBorder
+
+            helpBarBg.layer?.backgroundColor = NSColor(calibratedRed: 0.965, green: 0.94, blue: 0.84, alpha: 1.0).cgColor
+            helpBarBg.layer?.borderColor = NSColor(calibratedRed: 0.82, green: 0.76, blue: 0.54, alpha: 1.0).cgColor
 
             tileView.layer?.backgroundColor = NSColor(calibratedWhite: 0.98, alpha: 1.0).cgColor
             tileView.layer?.borderColor = NSColor(calibratedWhite: 0.72, alpha: 1.0).cgColor
@@ -1281,6 +1647,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             let primaryText = NSColor(calibratedWhite: 0.10, alpha: 1.0)
             let secondaryText = NSColor(calibratedWhite: 0.34, alpha: 1.0)
             titleLabel.textColor = primaryText
+            bundleNoteLabel?.textColor = NSColor(calibratedWhite: 0.48, alpha: 1.0)
+            scanDepthLabel?.textColor = primaryText
+            scanAsLabel?.textColor = primaryText
             filterTitle.textColor = primaryText
             addTextHeadline.textColor = primaryText
             applyToLabel.textColor = primaryText
@@ -1390,11 +1759,76 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             selectFilteredRow(0)
         } else {
             selectedMainIndex = -1
+            titleLabel.frame = NSRect(x: 486, y: 642, width: 910, height: 26)
             titleLabel.stringValue = "No Libraries Match the Selected Filter"
+            bundleNoteLabel?.stringValue = ""
+            bundleNoteLabel?.isHidden = true
             metaLabel.stringValue = "Switch the filter above to All, Local, New, or OK."
             tileView.image = nil
             bannerView.image = nil
         }
+    }
+
+    @objc func decreaseScanDepth() {
+        guard !isScanning, maxScanDepth > 1 else { return }
+        maxScanDepth -= 1
+        scanDepthLabel?.stringValue = "Scan Depth: \(maxScanDepth)"
+        if let root = lastScannedRoot {
+            scanInBackground(root: root)
+        } else {
+            statusLabel.stringValue = "Scan Depth set to \(maxScanDepth) level\(maxScanDepth == 1 ? "" : "s")."
+        }
+    }
+
+    @objc func increaseScanDepth() {
+        guard !isScanning, maxScanDepth < 10 else { return }
+        maxScanDepth += 1
+        scanDepthLabel?.stringValue = "Scan Depth: \(maxScanDepth)"
+        if let root = lastScannedRoot {
+            scanInBackground(root: root)
+        } else {
+            statusLabel.stringValue = "Scan Depth set to \(maxScanDepth) levels."
+        }
+    }
+
+    @objc func toggleSingleFolderMode() {
+        isSingleFolderMode.toggle()
+        singleFolderBtn?.state = isSingleFolderMode ? .on : .off
+        singleFolderBtn?.title = isSingleFolderMode ? "Single Library" : "Parent"
+        if let icon = symbolImage(isSingleFolderMode ? "folder.fill" : "folder.badge.gearshape", accessibility: "Folder Mode") {
+            singleFolderBtn?.image = icon
+        }
+        if let root = lastScannedRoot {
+            if isSingleFolderMode {
+                loadSingleFolderDirectly(root)
+            } else {
+                scanInBackground(root: root)
+            }
+        } else {
+            statusLabel.stringValue = isSingleFolderMode
+                ? "Mode: Single Library — next picked folder will load directly as one library."
+                : "Mode: Parent — next picked folder will scan for libraries inside it."
+        }
+    }
+
+    private func loadSingleFolderDirectly(_ folder: URL) {
+        let stdDir = folder.standardizedFileURL
+        let fm = FileManager.default
+        let name = stdDir.lastPathComponent
+        let hasNI = hasAnyNIArtwork(forLibName: name, fileManager: fm)
+        let localArt = findLocalImage(in: stdDir)
+        let entry = LibraryEntry(
+            name: name,
+            path: stdDir,
+            vendor: "Standalone / Root",
+            hasNIArtwork: hasNI,
+            localArtURL: localArt,
+            isChecked: false,
+            isBundleOnly: false
+        )
+        libraries = [entry]
+        rebuildFilteredList(preserveSelection: false)
+        statusLabel.stringValue = "Loaded single folder '\(name)'."
     }
 
     @objc func selectFolder() {
@@ -1404,11 +1838,37 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
         if panel.runModal() == .OK, let root = panel.url {
-            scanInBackground(root: root)
+            lastScannedRoot = root
+            if isSingleFolderMode {
+                loadSingleFolderDirectly(root)
+            } else {
+                scanInBackground(root: root)
+            }
         }
     }
 
-    private func resolveLibraryFolder(for fileURL: URL, inside root: URL) -> (libDir: URL, vendor: String)? {
+    private func hasLibraryRootMarkers(in folder: URL) -> Bool {
+        let fm = FileManager.default
+        guard let items = try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else {
+            return false
+        }
+        let markerNames: Set<String> = [
+            "samples", "sample", "instruments", "nki", "nkm", "nkb",
+            "multis", "snapshots", "documentation", "manuals"
+        ]
+        for item in items {
+            let ext = item.pathExtension.lowercased()
+            if ext == "nicnt" || ext == "nkr" || ext == "nkc" {
+                return true
+            }
+            if markerNames.contains(item.lastPathComponent.lowercased()) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func resolveLibraryFolder(for fileURL: URL, inside root: URL, depthLimit: Int) -> (libDir: URL, vendor: String)? {
         let rootPath = root.standardizedFileURL.path
         var current = fileURL.deletingLastPathComponent().standardizedFileURL
 
@@ -1422,10 +1882,20 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         }
 
         let rootParts = root.standardizedFileURL.pathComponents
-        let curParts = current.pathComponents
-        if curParts.count > rootParts.count + 1 {
-            let candidateLib = URL(fileURLWithPath: rootParts.plusCount(min(curParts.count, rootParts.count + 2)).joined(separator: "/"))
-            current = candidateLib
+
+        // Walk upward to the owning library folder (which usually carries .nicnt/.nkr/.nkc, Samples, Instruments, etc.)
+        // while staying at least 1 level below root and within the active scan depth limit.
+        let allowedLevelsBelowRoot = max(1, depthLimit)
+        while current.pathComponents.count > rootParts.count + 1 {
+            if hasLibraryRootMarkers(in: current) {
+                break
+            }
+            current = current.deletingLastPathComponent().standardizedFileURL
+        }
+
+        let maxParts = rootParts.count + allowedLevelsBelowRoot
+        if current.pathComponents.count > maxParts {
+            current = URL(fileURLWithPath: rootParts.plusCount(maxParts).joined(separator: "/"))
         }
 
         guard current.path != rootPath else { return nil }
@@ -1443,10 +1913,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
 
     private func scanInBackground(root: URL) {
         isScanning = true
+        let activeDepthLimit = maxScanDepth
         scanProgressBar.isHidden = false
         scanProgressBar.isIndeterminate = true
         scanProgressBar.startAnimation(nil)
-        statusLabel.stringValue = "Scanning library folders in background (skipping Samples)..."
+        statusLabel.stringValue = "Scanning library folders up to depth \(activeDepthLimit) (skipping Samples)..."
         DispatchQueue.global(qos: .userInitiated).async {
             let fm = FileManager.default
             var found: [URL: LibraryEntry] = [:]
@@ -1469,7 +1940,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
 
                     let stdURL = url.standardizedFileURL
                     let depth = stdURL.pathComponents.count - rootDepth
-                    if depth > 5 {
+                    if depth > activeDepthLimit {
                         enumerator.skipDescendants()
                         continue
                     }
@@ -1484,7 +1955,24 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
 
                     let ext = stdURL.pathExtension.lowercased()
                     if ext == "nki" || ext == "nkm" || ext == "nkb" {
-                        if let resolved = self.resolveLibraryFolder(for: stdURL, inside: root) {
+                        if let resolved = self.resolveLibraryFolder(for: stdURL, inside: root, depthLimit: activeDepthLimit) {
+                            let libDir = resolved.libDir
+                            if let existing = found[libDir], !existing.isBundleOnly { continue }
+                            let name = libDir.lastPathComponent
+                            let hasNI = self.hasAnyNIArtwork(forLibName: name, fileManager: fm)
+                            let localArt = self.findLocalImage(in: libDir)
+                            found[libDir] = LibraryEntry(
+                                name: name,
+                                path: libDir,
+                                vendor: resolved.vendor,
+                                hasNIArtwork: hasNI,
+                                localArtURL: localArt,
+                                isChecked: false,
+                                isBundleOnly: false
+                            )
+                        }
+                    } else if ext == "nkr" || ext == "nkc" {
+                        if let resolved = self.resolveLibraryFolder(for: stdURL, inside: root, depthLimit: activeDepthLimit) {
                             let libDir = resolved.libDir
                             if found[libDir] == nil {
                                 let name = libDir.lastPathComponent
@@ -1496,7 +1984,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
                                     vendor: resolved.vendor,
                                     hasNIArtwork: hasNI,
                                     localArtURL: localArt,
-                                    isChecked: false
+                                    isChecked: false,
+                                    isBundleOnly: true
                                 )
                             }
                         }
@@ -1511,7 +2000,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
                 self.scanProgressBar.stopAnimation(nil)
                 self.scanProgressBar.isHidden = true
                 self.rebuildFilteredList(preserveSelection: false)
-                self.statusLabel.stringValue = "Found \(self.libraries.count) library folders. Use Filter List to narrow by Local, New, or OK."
+                self.statusLabel.stringValue = "Found \(self.libraries.count) library folders (Scan Depth: \(activeDepthLimit)). Use Filter List to narrow by Local, New, or OK."
             }
         }
     }
@@ -1550,8 +2039,26 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         guard libraries.indices.contains(idx) else { return }
         selectedMainIndex = idx
         let lib = libraries[idx]
-        titleLabel.stringValue = lib.name
-        metaLabel.stringValue = "Vendor Folder: \(lib.vendor) | \(lib.path.path)"
+                let baseTitle = "\(lib.name)\(lib.isBundleOnly ? "*" : "")"
+        titleLabel.stringValue = baseTitle
+        if lib.isBundleOnly {
+            let noteText = "(* bundle folder)"
+            let noteFont = NSFont.systemFont(ofSize: 11.5, weight: .regular)
+            let noteW = min(130.0, ceil((noteText as NSString).size(withAttributes: [.font: noteFont]).width) + 6.0)
+            let titleFont = NSFont.systemFont(ofSize: 19, weight: .bold)
+            let titleW = min(778.0, ceil((baseTitle as NSString).size(withAttributes: [.font: titleFont]).width) + 6.0)
+            titleLabel.frame = NSRect(x: 486, y: 642, width: titleW, height: 26)
+            let noteX = min(486.0 + titleW + 6.0, 1396.0 - noteW)
+            bundleNoteLabel?.frame = NSRect(x: noteX, y: 645, width: noteW, height: 20)
+            bundleNoteLabel?.stringValue = noteText
+            bundleNoteLabel?.isHidden = false
+        } else {
+            titleLabel.frame = NSRect(x: 486, y: 642, width: 910, height: 26)
+            bundleNoteLabel?.stringValue = ""
+            bundleNoteLabel?.isHidden = true
+        }
+        let bundleNote = lib.isBundleOnly ? " | *Bundle-only (.nkr/.nkc, no .nki/.nkm/.nkb)" : ""
+        metaLabel.stringValue = "Vendor Folder: \(lib.vendor)\(bundleNote) | \(lib.path.path)" 
         printTitleField?.stringValue = ""
         printTitleField?.placeholderString = "Optional print text (e.g. \(lib.name)) — click Finalise..."
 
@@ -1620,8 +2127,20 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         cleanOriginalImage = img
         stagedImage = img
         stagedSource = source
-        finalizedTileSpec = FinalizedOverlaySpec()
-        finalizedBannerSpec = FinalizedOverlaySpec()
+        if !isTileLocked {
+            finalizedTileSpec = FinalizedOverlaySpec()
+            tileZoom = 1.0
+            tilePan = .zero
+            tileZoomSlider?.doubleValue = 1.0
+            tileZoomLabel?.stringValue = "100%"
+        }
+        if !isBannerLocked {
+            finalizedBannerSpec = FinalizedOverlaySpec()
+            bannerZoom = 1.0
+            bannerPan = .zero
+            bannerZoomSlider?.doubleValue = 1.0
+            bannerZoomLabel?.stringValue = "100%"
+        }
         if let u = urlString {
             setActiveURL(u)
         }
@@ -1639,7 +2158,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     }
 
     private func selectedOverlayFontName() -> String {
-        return fontFamilyPopup?.titleOfSelectedItem ?? "Arial Bold"
+        return fontFamilyPopup?.titleOfSelectedItem ?? "Helvetica Neue"
     }
 
     private func activeOverlayTitleText() -> String {
@@ -1659,7 +2178,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
 
     private func buildTileImage(from base: NSImage, spec: FinalizedOverlaySpec) -> NSImage {
         let tileSize = NSSize(width: 500, height: 260)
-        let baseCropped = crop(base, to: tileSize)
+        let baseCropped = applyZoomAndPan(to: base, targetSize: tileSize, zoom: tileZoom, pan: tilePan)
         guard spec.hasOverlay, !spec.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return baseCropped
         }
@@ -1668,13 +2187,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             titleText: spec.title,
             fontName: spec.fontName,
             basePointSize: spec.basePointSize,
+            isBold: spec.isBold,
+            isItalic: spec.isItalic,
             targetSize: tileSize
         )
     }
 
     private func buildBannerImage(from base: NSImage, spec: FinalizedOverlaySpec) -> NSImage {
         let bannerSize = NSSize(width: 1280, height: 152)
-        let baseCropped = crop(base, to: bannerSize)
+        let baseCropped = applyZoomAndPan(to: base, targetSize: bannerSize, zoom: bannerZoom, pan: bannerPan)
         guard spec.hasOverlay, !spec.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return baseCropped
         }
@@ -1683,20 +2204,26 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             titleText: spec.title,
             fontName: spec.fontName,
             basePointSize: spec.basePointSize,
+            isBold: spec.isBold,
+            isItalic: spec.isItalic,
             targetSize: bannerSize
         )
     }
 
     private func rebuildBasePreviewsFromOriginal() {
         guard let base = cleanOriginalImage else {
-            tileView?.image = nil
-            bannerView?.image = nil
+            if !isTileLocked { tileView?.image = nil }
+            if !isBannerLocked { bannerView?.image = nil }
             return
         }
-        finalizedTilePreviewImage = buildTileImage(from: base, spec: finalizedTileSpec)
-        finalizedBannerPreviewImage = buildBannerImage(from: base, spec: finalizedBannerSpec)
-        tileView?.image = finalizedTilePreviewImage
-        bannerView?.image = finalizedBannerPreviewImage
+        if !isTileLocked {
+            finalizedTilePreviewImage = buildTileImage(from: base, spec: finalizedTileSpec)
+            tileView?.image = finalizedTilePreviewImage
+        }
+        if !isBannerLocked {
+            finalizedBannerPreviewImage = buildBannerImage(from: base, spec: finalizedBannerSpec)
+            bannerView?.image = finalizedBannerPreviewImage
+        }
     }
 
     private func currentDraftSpec() -> FinalizedOverlaySpec {
@@ -1705,7 +2232,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             hasOverlay: !txt.isEmpty,
             title: txt,
             fontName: selectedOverlayFontName(),
-            basePointSize: selectedOverlayFontSize()
+            basePointSize: selectedOverlayFontSize(),
+            isBold: overlayBold,
+            isItalic: overlayItalic
         )
     }
 
@@ -1802,41 +2331,58 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         titleText: String,
         fontName: String,
         basePointSize: CGFloat,
+        isBold: Bool,
+        isItalic: Bool,
         targetSize: NSSize
     ) -> NSImage {
         let trimmed = titleText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return baseImage }
 
-        let out = NSImage(size: targetSize)
-        out.lockFocus()
-        NSGraphicsContext.current?.imageInterpolation = .high
-        baseImage.draw(in: NSRect(origin: .zero, size: targetSize), from: .zero, operation: .copy, fraction: 1.0)
+        let isPixelStyle = (fontName == "Pixel (Retro)")
+        let pixelFactor: CGFloat = isPixelStyle ? 3.0 : 1.0
+        let renderSize = isPixelStyle
+            ? NSSize(width: max(64.0, round(targetSize.width / pixelFactor)),
+                     height: max(32.0, round(targetSize.height / pixelFactor)))
+            : targetSize
 
-        let horizontalMargin: CGFloat = max(20.0, targetSize.width * 0.05)
-        let maxTextWidth = max(40.0, targetSize.width - (horizontalMargin * 2.0))
-        let maxTextHeight = max(20.0, targetSize.height * 0.78)
+        let textLayer = NSImage(size: renderSize)
+        textLayer.lockFocus()
+        NSGraphicsContext.current?.imageInterpolation = isPixelStyle ? .none : .high
+        NSGraphicsContext.current?.shouldAntialias = !isPixelStyle
 
-        var chosenPointSize = scaledFontSize(baseSize: basePointSize, for: targetSize)
+        let horizontalMargin: CGFloat = max(8.0, renderSize.width * 0.05)
+        let maxTextWidth = max(24.0, renderSize.width - (horizontalMargin * 2.0))
+        let maxTextHeight = max(12.0, renderSize.height * 0.78)
+
+        var chosenPointSize = scaledFontSize(baseSize: basePointSize, for: renderSize)
 
         let paragraph = NSMutableParagraphStyle()
         paragraph.alignment = .center
         paragraph.lineBreakMode = .byWordWrapping
 
         let shadow = NSShadow()
-        shadow.shadowColor = NSColor.black.withAlphaComponent(0.85)
-        shadow.shadowOffset = NSSize(width: 0, height: -2)
-        shadow.shadowBlurRadius = max(4.0, chosenPointSize * 0.14)
+        shadow.shadowColor = NSColor.black.withAlphaComponent(isPixelStyle ? 0.95 : 0.85)
+        shadow.shadowOffset = NSSize(width: isPixelStyle ? 1 : 0, height: isPixelStyle ? -1 : -2)
+        shadow.shadowBlurRadius = isPixelStyle ? 0.0 : max(4.0, chosenPointSize * 0.14)
 
         func makeAttributes(for pt: CGFloat) -> [NSAttributedString.Key: Any] {
-            let font = NSFont(name: fontName, size: pt)
-                ?? NSFont(name: "Arial Bold", size: pt)
-                ?? NSFont.boldSystemFont(ofSize: pt)
-            return [
+            let font = self.styledFont(family: fontName, size: pt, bold: isBold, italic: isItalic)
+            var attrs: [NSAttributedString.Key: Any] = [
                 .font: font,
                 .foregroundColor: NSColor.white,
                 .paragraphStyle: paragraph,
                 .shadow: shadow
             ]
+            // Synthesize italic slant if requested and the font family lacks a native italic face
+            if isItalic && !NSFontManager.shared.traits(of: font).contains(.italicFontMask) {
+                attrs[.obliqueness] = 0.22
+            }
+            // Synthesize bold weight if requested and the font family lacks a native bold face
+            if isBold && !NSFontManager.shared.traits(of: font).contains(.boldFontMask) {
+                attrs[.strokeWidth] = -3.0
+                attrs[.strokeColor] = NSColor.white
+            }
+            return attrs
         }
 
         var attrStr = NSAttributedString(string: trimmed, attributes: makeAttributes(for: chosenPointSize))
@@ -1845,7 +2391,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             options: [.usesLineFragmentOrigin, .usesFontLeading]
         )
 
-        while (measured.height > maxTextHeight || ceil(measured.width) > maxTextWidth) && chosenPointSize > 11.0 {
+        let minPt: CGFloat = isPixelStyle ? 6.0 : 11.0
+        while (measured.height > maxTextHeight || ceil(measured.width) > maxTextWidth) && chosenPointSize > minPt {
             chosenPointSize -= 1.0
             attrStr = NSAttributedString(string: trimmed, attributes: makeAttributes(for: chosenPointSize))
             measured = attrStr.boundingRect(
@@ -1855,10 +2402,17 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         }
 
         let boxHeight = ceil(measured.height) + 4.0
-        let boxY = max(4.0, (targetSize.height - boxHeight) / 2.0)
+        let boxY = max(2.0, (renderSize.height - boxHeight) / 2.0)
         let drawBox = NSRect(x: horizontalMargin, y: boxY, width: maxTextWidth, height: boxHeight)
         attrStr.draw(with: drawBox, options: [.usesLineFragmentOrigin, .usesFontLeading])
+        textLayer.unlockFocus()
 
+        let out = NSImage(size: targetSize)
+        out.lockFocus()
+        NSGraphicsContext.current?.imageInterpolation = .high
+        baseImage.draw(in: NSRect(origin: .zero, size: targetSize), from: .zero, operation: .copy, fraction: 1.0)
+        NSGraphicsContext.current?.imageInterpolation = isPixelStyle ? .none : .high
+        textLayer.draw(in: NSRect(origin: .zero, size: targetSize), from: .zero, operation: .sourceOver, fraction: 1.0)
         out.unlockFocus()
         return out
     }
@@ -2177,33 +2731,41 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         let src = image.size
         guard src.width > 0, src.height > 0 else { return image }
         let scale = max(target.width / src.width, target.height / src.height)
+        guard scale > 1.0 else { return image }
+
         let workingSize = NSSize(
-            width: max(target.width, ceil(src.width * max(scale, 1.0))),
-            height: max(target.height, ceil(src.height * max(scale, 1.0)))
+            width: max(target.width, ceil(src.width * scale)),
+            height: max(target.height, ceil(src.height * scale))
         )
+
+        if isHiResEnhanced,
+           let tiff = image.tiffRepresentation,
+           let ciInput = CIImage(data: tiff),
+           let lanczos = CIFilter(name: "CILanczosScaleTransform") {
+            lanczos.setValue(ciInput, forKey: kCIInputImageKey)
+            lanczos.setValue(NSNumber(value: Double(scale)), forKey: kCIInputScaleKey)
+            lanczos.setValue(NSNumber(value: 1.0), forKey: kCIInputAspectRatioKey)
+
+            if var scaledCI = lanczos.outputImage {
+                if scale > 1.15, let sharpen = CIFilter(name: "CISharpenLuminance") {
+                    let sharpenAmount = min(0.70, max(0.25, (scale - 1.0) * 0.24))
+                    sharpen.setValue(scaledCI, forKey: kCIInputImageKey)
+                    sharpen.setValue(NSNumber(value: Double(sharpenAmount)), forKey: kCIInputSharpnessKey)
+                    if let sharpenedOut = sharpen.outputImage {
+                        scaledCI = sharpenedOut
+                    }
+                }
+                if let cgOut = ciContext.createCGImage(scaledCI, from: scaledCI.extent) {
+                    return NSImage(cgImage: cgOut, size: workingSize)
+                }
+            }
+        }
 
         let upscaled = NSImage(size: workingSize)
         upscaled.lockFocus()
         NSGraphicsContext.current?.imageInterpolation = .high
         image.draw(in: NSRect(origin: .zero, size: workingSize), from: NSRect(origin: .zero, size: src), operation: .copy, fraction: 1.0)
         upscaled.unlockFocus()
-
-        guard isHiResEnhanced,
-              scale > 1.15,
-              let tiff = upscaled.tiffRepresentation,
-              let ciImg = CIImage(data: tiff) else {
-            return upscaled
-        }
-
-        let sharpenAmount = min(0.65, max(0.25, (scale - 1.0) * 0.22))
-        if let sharpenFilter = CIFilter(name: "CISharpenLuminance") {
-            sharpenFilter.setValue(ciImg, forKey: kCIInputImageKey)
-            sharpenFilter.setValue(sharpenAmount, forKey: kCIInputSharpnessKey)
-            if let outCI = sharpenFilter.outputImage,
-               let cgOut = ciContext.createCGImage(outCI, from: outCI.extent) {
-                return NSImage(cgImage: cgOut, size: workingSize)
-            }
-        }
         return upscaled
     }
 
@@ -2292,11 +2854,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         if saveThumbnail {
             let artSize = NSSize(width: 500, height: 260)
             let pluginSize = NSSize(width: 268, height: 132)
-            var artImg = crop(baseImage, to: artSize)
-            var pluginImg = crop(baseImage, to: pluginSize)
+            let pluginPan = CGPoint(x: tilePan.x * (pluginSize.width / artSize.width),
+                                    y: tilePan.y * (pluginSize.height / artSize.height))
+            var artImg = applyZoomAndPan(to: baseImage, targetSize: artSize, zoom: tileZoom, pan: tilePan)
+            var pluginImg = applyZoomAndPan(to: baseImage, targetSize: pluginSize, zoom: tileZoom, pan: pluginPan)
             if tileSpec.hasOverlay && !tileSpec.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                artImg = renderWithCustomPrint(artImg, titleText: tileSpec.title, fontName: tileSpec.fontName, basePointSize: tileSpec.basePointSize, targetSize: artSize)
-                pluginImg = renderWithCustomPrint(pluginImg, titleText: tileSpec.title, fontName: tileSpec.fontName, basePointSize: tileSpec.basePointSize, targetSize: pluginSize)
+                artImg = renderWithCustomPrint(artImg, titleText: tileSpec.title, fontName: tileSpec.fontName, basePointSize: tileSpec.basePointSize, isBold: tileSpec.isBold, isItalic: tileSpec.isItalic, targetSize: artSize)
+                pluginImg = renderWithCustomPrint(pluginImg, titleText: tileSpec.title, fontName: tileSpec.fontName, basePointSize: tileSpec.basePointSize, isBold: tileSpec.isBold, isItalic: tileSpec.isItalic, targetSize: pluginSize)
             }
             let artURL = dir.appendingPathComponent("MST_artwork.png")
             let pluginURL = dir.appendingPathComponent("MST_plugin.png")
@@ -2306,9 +2870,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
 
         if saveBanner {
             let bannerSize = NSSize(width: 1280, height: 152)
-            var bannerImg = crop(baseImage, to: bannerSize)
+            var bannerImg = applyZoomAndPan(to: baseImage, targetSize: bannerSize, zoom: bannerZoom, pan: bannerPan)
             if bannerSpec.hasOverlay && !bannerSpec.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                bannerImg = renderWithCustomPrint(bannerImg, titleText: bannerSpec.title, fontName: bannerSpec.fontName, basePointSize: bannerSpec.basePointSize, targetSize: bannerSize)
+                bannerImg = renderWithCustomPrint(bannerImg, titleText: bannerSpec.title, fontName: bannerSpec.fontName, basePointSize: bannerSpec.basePointSize, isBold: bannerSpec.isBold, isItalic: bannerSpec.isItalic, targetSize: bannerSize)
             }
             let bannerURL = dir.appendingPathComponent("NKS2_hardware_banner.png")
             if savePNG(bannerImg, to: bannerURL) { writtenURLs.append(bannerURL) }
@@ -2402,8 +2966,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         saveCurrentSelection(
             saveThumbnail: true,
             saveBanner: false,
-            actionName: "Saved Thumbnail Only",
-            doneMessage: "Saved Thumbnail Artwork"
+            actionName: "Saved Tile Only",
+            doneMessage: "Saved Tile Artwork"
         )
     }
 
@@ -2421,7 +2985,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             saveThumbnail: true,
             saveBanner: true,
             actionName: "Saved Both",
-            doneMessage: "Saved Thumbnail & Banner Artwork"
+            doneMessage: "Saved Tile & Banner Artwork"
         )
     }
 
@@ -2585,16 +3149,17 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             let box = NSButton(checkboxWithTitle: "", target: self, action: #selector(rowCheckboxToggled(_:)))
             box.state = lib.isChecked ? .on : .off
             box.tag = mainIdx
-            box.frame = NSRect(x: 19, y: 3, width: 22, height: 18)
+            box.frame = NSRect(x: 19, y: 3, width: 20, height: 18)
             cell.addSubview(box)
             return cell
         } else {
             let cell = NSTableCellView()
             let tagStr = lib.hasNIArtwork ? "[OK]" : (lib.localArtURL != nil ? "[Local]" : "[New]")
-            let label = NSTextField(labelWithString: "\(tagStr) \(lib.name)")
+            let bundleMark = lib.isBundleOnly ? "*" : ""
+            let label = NSTextField(labelWithString: "\(tagStr) \(lib.name)\(bundleMark)")
             label.font = NSFont.systemFont(ofSize: 12)
             label.lineBreakMode = .byTruncatingTail
-            label.frame = NSRect(x: 6, y: 3, width: 334, height: 18)
+            label.frame = NSRect(x: 6, y: 3, width: 372, height: 18)
             cell.addSubview(label)
             return cell
         }
@@ -2612,6 +3177,154 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         let row = tableView.selectedRow
         if row >= 0 { selectFilteredRow(row) }
     }
+
+    // MARK: - v43 Drag-and-Drop, Pan, Zoom, Lock & .nicnt Helpers
+    private func handleDroppedImage(_ img: NSImage, source: String, urlString: String) {
+        if isTileLocked && isBannerLocked {
+            statusLabel.stringValue = "Both Tile and Banner are locked. Unlock at least one slot to drop an image."
+            return
+        }
+        setStaged(img, source: source, urlString: urlString.isEmpty ? nil : urlString)
+    }
+
+    private func panTileBy(dx: CGFloat, dy: CGFloat) {
+        guard !isTileLocked, cleanOriginalImage != nil else { return }
+        tilePan.x += dx
+        tilePan.y += dy
+        rebuildBasePreviewsFromOriginal()
+    }
+
+    private func panBannerBy(dx: CGFloat, dy: CGFloat) {
+        guard !isBannerLocked, cleanOriginalImage != nil else { return }
+        bannerPan.x += dx
+        bannerPan.y += dy
+        rebuildBasePreviewsFromOriginal()
+    }
+
+    private func adjustTileZoom(by delta: CGFloat) {
+        guard !isTileLocked, cleanOriginalImage != nil else { return }
+        tileZoom = min(3.0, max(1.0, tileZoom + delta))
+        tileZoomSlider?.doubleValue = Double(tileZoom)
+        tileZoomLabel?.stringValue = "\(Int(round(tileZoom * 100)))%"
+        rebuildBasePreviewsFromOriginal()
+    }
+
+    private func adjustBannerZoom(by delta: CGFloat) {
+        guard !isBannerLocked, cleanOriginalImage != nil else { return }
+        bannerZoom = min(3.0, max(1.0, bannerZoom + delta))
+        bannerZoomSlider?.doubleValue = Double(bannerZoom)
+        bannerZoomLabel?.stringValue = "\(Int(round(bannerZoom * 100)))%"
+        rebuildBasePreviewsFromOriginal()
+    }
+
+    @objc func toggleLockTile() {
+        isTileLocked.toggle()
+        lockTileBtn?.title = isTileLocked ? "Unlock Tile" : "Lock Tile"
+        tileView?.isPanningEnabled = !isTileLocked
+        tileLockBadge?.isHidden = !isTileLocked
+        statusLabel.stringValue = isTileLocked
+            ? "Tile locked (GUI badge shown; never saved to disk)."
+            : "Tile unlocked."
+    }
+
+    @objc func toggleLockBanner() {
+        isBannerLocked.toggle()
+        lockBannerBtn?.title = isBannerLocked ? "Unlock Banner" : "Lock Banner"
+        bannerView?.isPanningEnabled = !isBannerLocked
+        bannerLockBadge?.isHidden = !isBannerLocked
+        statusLabel.stringValue = isBannerLocked
+            ? "Banner locked (GUI badge shown; never saved to disk)."
+            : "Banner unlocked."
+    }
+
+    @objc func toggleOverlayBold() {
+        overlayBold = (boldToggleBtn?.state == .on)
+        liveOverlaySettingsChanged()
+    }
+
+    @objc func toggleOverlayItalic() {
+        overlayItalic = (italicToggleBtn?.state == .on)
+        liveOverlaySettingsChanged()
+    }
+
+    @objc func tileZoomChanged(_ sender: NSSlider) {
+        tileZoom = CGFloat(sender.doubleValue)
+        tileZoomLabel?.stringValue = "\(Int(round(tileZoom * 100)))%"
+        rebuildBasePreviewsFromOriginal()
+    }
+
+    @objc func bannerZoomChanged(_ sender: NSSlider) {
+        bannerZoom = CGFloat(sender.doubleValue)
+        bannerZoomLabel?.stringValue = "\(Int(round(bannerZoom * 100)))%"
+        rebuildBasePreviewsFromOriginal()
+    }
+
+    @objc func resetTileFraming() {
+        tileZoom = 1.0
+        tilePan = .zero
+        tileZoomSlider?.doubleValue = 1.0
+        tileZoomLabel?.stringValue = "100%"
+        rebuildBasePreviewsFromOriginal()
+    }
+
+    @objc func resetBannerFraming() {
+        bannerZoom = 1.0
+        bannerPan = .zero
+        bannerZoomSlider?.doubleValue = 1.0
+        bannerZoomLabel?.stringValue = "100%"
+        rebuildBasePreviewsFromOriginal()
+    }
+
+    private func applyZoomAndPan(to image: NSImage, targetSize: NSSize, zoom: CGFloat, pan: CGPoint) -> NSImage {
+        let out = NSImage(size: targetSize)
+        out.lockFocus()
+        NSGraphicsContext.current?.imageInterpolation = .high
+        let srcSize = image.size
+        guard srcSize.width > 0, srcSize.height > 0 else {
+            out.unlockFocus()
+            return out
+        }
+        let effZoom = max(1.0, zoom)
+        let effectiveTarget = NSSize(width: targetSize.width * effZoom, height: targetSize.height * effZoom)
+        let prepared = enhanceHiResSourceIfNeeded(image, target: effectiveTarget)
+        let pSrc = prepared.size
+        let baseScale = max(targetSize.width / pSrc.width, targetSize.height / pSrc.height)
+        let effScale = baseScale * effZoom
+        let drawW = pSrc.width * effScale
+        let drawH = pSrc.height * effScale
+        let maxOffsetX = max(0.0, (drawW - targetSize.width) / 2.0)
+        let maxOffsetY = max(0.0, (drawH - targetSize.height) / 2.0)
+        let clampedPanX = min(maxOffsetX, max(-maxOffsetX, pan.x))
+        let clampedPanY = min(maxOffsetY, max(-maxOffsetY, pan.y))
+        let drawX = (targetSize.width - drawW) / 2.0 + clampedPanX
+        let drawY = (targetSize.height - drawH) / 2.0 + clampedPanY
+        prepared.draw(in: NSRect(x: drawX, y: drawY, width: drawW, height: drawH),
+                      from: NSRect(origin: .zero, size: pSrc),
+                      operation: .copy,
+                      fraction: 1.0)
+        out.unlockFocus()
+        return out
+    }
+
+    private func styledFont(family: String, size: CGFloat, bold: Bool, italic: Bool) -> NSFont {
+        let resolvedFamily: String
+        if family == "Pixel (Retro)" {
+            let installed = Set(NSFontManager.shared.availableFontFamilies)
+            let pixelCandidates = ["Press Start 2P", "Silkscreen", "VT323", "Pixelify Sans", "Monaco", "Menlo"]
+            resolvedFamily = pixelCandidates.first(where: { installed.contains($0) }) ?? "Menlo"
+        } else {
+            resolvedFamily = family
+        }
+        var font = NSFont(name: resolvedFamily, size: size) ?? NSFont.systemFont(ofSize: size)
+        var traits: NSFontTraitMask = []
+        if bold { traits.insert(.boldFontMask) }
+        if italic { traits.insert(.italicFontMask) }
+        if !traits.isEmpty {
+            font = NSFontManager.shared.convert(font, toHaveTrait: traits)
+        }
+        return font
+    }
+
 }
 
 private extension Array where Element == String {
