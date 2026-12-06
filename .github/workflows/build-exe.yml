@@ -10,18 +10,18 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup .NET
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@v6
         with:
           dotnet-version: '8.0.x'
 
-      - name: Publish EXE
-        run: dotnet publish -c Release -r win-x64 --self-contained true -o out
+      - name: Publish Windows EXE
+        run: dotnet publish Windows/KontaktArtManagerWin.csproj -c Release -r win-x64 --self-contained true -o out
 
       - name: Upload EXE artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: KontaktArtManager-win-x64
           path: out/*.exe
