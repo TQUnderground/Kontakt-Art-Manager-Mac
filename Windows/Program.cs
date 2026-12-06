@@ -94,7 +94,6 @@ public sealed class MainForm : Form
     private Point _bannerDragStart;
     private bool _bannerDragging;
 
-    // UI Controls
     private Panel _topBar = null!;
     private Panel _filterBar = null!;
     private Panel _workspacePanel = null!;
@@ -258,7 +257,6 @@ public sealed class MainForm : Form
 
         _workspacePanel = new Panel { Dock = DockStyle.Fill };
 
-        // Left list + Batch panel
         var leftCol = new Panel { Left = 12, Top = 8, Width = 420, Height = 682, Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left };
 
         _libraryList = new ListView
@@ -311,7 +309,6 @@ public sealed class MainForm : Form
         leftCol.Controls.Add(_libraryList);
         leftCol.Controls.Add(_batchPanel);
 
-        // Right workspace area
         int rx = 444;
         _titleLabel = new Label { Text = "Select a Kontakt Libraries Folder", Left = rx, Top = 8, Width = 920, Height = 26, Font = new Font("Segoe UI", 15f, FontStyle.Bold) };
         _metaLabel = new Label { Text = "", Left = rx, Top = 36, Width = 920, Height = 18 };
@@ -326,7 +323,6 @@ public sealed class MainForm : Form
         var browserBtn = new Button { Text = "Browser Search", Left = rx + 622, Top = 59, Width = 125, Height = 28 };
         browserBtn.Click += (_, _) => OpenBrowserSearch();
 
-        // Preview card (Tile 500x260 + Banner 1280x152)
         _previewCard = new Panel { Left = rx, Top = 96, Width = 530, Height = 490 };
 
         var tileLbl = new Label { Text = "Browser Tile (500 x 260) — Drag to Pan, Wheel to Zoom, or Drop File:", Left = 10, Top = 8, Width = 510, Height = 18 };
@@ -442,7 +438,6 @@ public sealed class MainForm : Form
             bannerLbl, _bannerLockBadge, _bannerBox, bZoomLbl, _bannerZoomBar, _bannerZoomPct, resetBannerBtn, _lockBannerBtn
         });
 
-        // Overlay card + Save buttons on the right
         _overlayCard = new Panel { Left = rx + 540, Top = 96, Width = 380, Height = 245 };
         var ovTitle = new Label { Text = "Add Library Title to Picture", Left = 12, Top = 10, Width = 350, Height = 20, Font = new Font("Segoe UI", 10f, FontStyle.Bold) };
 
@@ -559,10 +554,10 @@ public sealed class MainForm : Form
         if (mode == ActiveViewMode.About)
         {
             _infoBox.Text =
-                $"Kontakt Art Manager ({AppVersion}) — Windows Port\n\n" +
-                $"• Output folder: {_niRoot}\n" +
-                "• Creates timestamped snapshots under _backups before overwriting existing assets.\n" +
-                "• Use at your own risk and verify results in Kontakt / Komplete Kontrol.";
+                $"Kontakt Art Manager ({AppVersion}) - Windows Port\n\n" +
+                $"- Output folder: {_niRoot}\n" +
+                "- Creates timestamped snapshots under _backups before overwriting existing assets.\n" +
+                "- Use at your own risk and verify results in Kontakt / Komplete Kontrol.";
         }
         else if (mode == ActiveViewMode.Help)
         {
@@ -1281,7 +1276,10 @@ public sealed class MainForm : Form
         var sb = new StringBuilder();
         sb.AppendLine("Library Folder,Detected Vendor Folder,Artwork Installed,Path");
         foreach (var l in _libraries)
-            sb.AppendLine($""{l.Name}","{l.Vendor}","{(l.HasNIArtwork ? "Yes" : "No")}","{l.Path}"");
+        {
+            string installed = l.HasNIArtwork ? "Yes" : "No";
+            sb.AppendLine($"\"{l.Name}\",\"{l.Vendor}\",\"{installed}\",\"{l.Path}\"");
+        }
 
         File.WriteAllText(sfd.FileName, sb.ToString(), Encoding.UTF8);
         _statusLabel.Text = $"Exported CSV to {Path.GetFileName(sfd.FileName)}.";
